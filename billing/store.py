@@ -1,0 +1,153 @@
+"""SQLite 持久化层：建表脚本与连接管理。
+
+设计要点：
+- 每个合约-使用月的 N 个低价分钟被实例化为 low_slot 表的 N 行，
+  一个低价分钟是否被卖出，完全由对应行的状态决定；配合主键唯一约束，
+  并发事务无法把同一分钟分配给两张回执。
+- 所有金额、分钟数、价格均为 INTEGER（题目要求整数）。
+"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- 合约：每个结算月拥有 low_quota 个低价分钟
+CREATE TABLE IF NOT EXISTS contract (
+    contract_id      TEXT PRIMARY KEY,
+    low_price        INTEGER NOT NULL CHECK (low_price >= 0),
+    high_price       INTEGER NOT NULL CHECK (high_price >= 0),
+    low_quota        INTEGER NOT NULL CHECK (low_quota >= 0)
+);
+
+-- 使用月维度的封账记录（一行 = 一个已封账月份）
+CREATE TABLE IF NOT EXISTS bill (
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    usage_month      TEXT NOT NULL,            -- YYYY-MM
+    closed_at        TEXT NOT NULL,
+    low_minutes      INTEGER NOT NULL,
+    high_minutes     INTEGER NOT NULL,
+    total_amount     INTEGER NOT NULL,
+    PRIMARY KEY (contract_id, usage_month)
+);
+
+-- 用量回执（含撤销后的回执，status 区分）
+CREATE TABLE IF NOT EXISTS receipt (
+    receipt_id       TEXT PRIMARY KEY,
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    usage_month      TEXT NOT NULL,
+    minutes          INTEGER NOT NULL CHECK (minutes > 0),
+    low_allocated    INTEGER NOT NULL DEFAULT 0,
+    high_allocated   INTEGER NOT NULL DEFAULT 0,
+    low_amount       INTEGER NOT NULL DEFAULT 0,
+    high_amount      INTEGER NOT NULL DEFAULT 0,
+    total_amount     INTEGER NOT NULL DEFAULT 0,
+    -- open: 正常在册；cancelled: 已撤销
+    status           TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open', 'cancelled')),
+    -- 撤销时的状态：none 未撤销；unbilled 未扣款直接释放；deducted 已扣款走退款
+    cancel_kind      TEXT NOT NULL DEFAULT 'none'
+                        CHECK (cancel_kind IN ('none', 'unbilled', 'deducted')),
+    cancelled_at     TEXT,
+    refund_draft_id  TEXT,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_cm
+    ON receipt(contract_id, usage_month);
+
+-- 低价分钟档位表：每个合约-月份 N 行，分钟编号 1..N
+CREATE TABLE IF NOT EXISTS low_slot (
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    usage_month      TEXT NOT NULL,
+    slot_no          INTEGER NOT NULL,
+    -- available: 可被新回执占用（含被退款重新释放的档位）
+    -- occupied:  被某张在册回执占用
+    -- pending_release: 已扣款回执撤销，等待模拟退款到账后才能释放
+    status           TEXT NOT NULL
+                        CHECK (status IN ('available', 'occupied', 'pending_release')),
+    receipt_id       TEXT REFERENCES receipt(receipt_id),
+    PRIMARY KEY (contract_id, usage_month, slot_no)
+);
+CREATE INDEX IF NOT EXISTS idx_slot_state
+    ON low_slot(contract_id, usage_month, status);
+
+-- 调整单：封账之后发生的迟来记账与撤销，只出调整，不改原账
+CREATE TABLE IF NOT EXISTS adjustment (
+    adjustment_id    TEXT PRIMARY KEY,
+    contract_id      TEXT NOT NULL,
+    usage_month      TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('late_usage', 'cancellation')),
+    receipt_id       TEXT NOT NULL,
+    low_minutes      INTEGER NOT NULL,
+    high_minutes     INTEGER NOT NULL,
+    amount           INTEGER NOT NULL,         -- 带符号：迟来为正，撤销为负
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_adj_cm
+    ON adjustment(contract_id, usage_month);
+
+-- 退款草案：一张已扣款回执被撤销时生成
+CREATE TABLE IF NOT EXISTS refund_draft (
+    draft_id         TEXT PRIMARY KEY,
+    contract_id      TEXT NOT NULL,
+    usage_month      TEXT NOT NULL,
+    receipt_id       TEXT NOT NULL,
+    -- 该笔撤销对应的高价分钟退款（高价分钟无档位限制，撤销即确认退款责任）
+    high_refund      INTEGER NOT NULL,
+    -- pending: 尚有低价分钟未到账；completed: 全部低价分钟到账
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'completed')),
+    created_at       TEXT NOT NULL
+);
+
+-- 退款草案条目：每条精确对应一个被占用的低价分钟编号
+CREATE TABLE IF NOT EXISTS refund_item (
+    draft_id         TEXT NOT NULL REFERENCES refund_draft(draft_id),
+    slot_no          INTEGER NOT NULL,
+    amount           INTEGER NOT NULL,         -- 该分钟的退款额 = 低价
+    -- pending: 等待模拟退款到账；arrived: 已到账，分钟已释放
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'arrived')),
+    arrived_at       TEXT,
+    PRIMARY KEY (draft_id, slot_no)
+);
+
+-- 模拟退款到账回执
+CREATE TABLE IF NOT EXISTS refund_arrival (
+    arrival_id       TEXT PRIMARY KEY,
+    draft_id         TEXT NOT NULL REFERENCES refund_draft(draft_id),
+    slot_nos         TEXT NOT NULL,            -- JSON 数组：草案中指定的分钟编号
+    amount           INTEGER NOT NULL,
+    created_at       TEXT NOT NULL
+);
+"""
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+
+
+@contextmanager
+def immediate_tx(conn: sqlite3.Connection):
+    """开启立即写事务。
+
+    BEGIN IMMEDIATE 立刻获取 RESERVED 锁，并发的记账/撤销/退款到账请求
+    在入口处串行化，配合 low_slot 主键与条件更新，杜绝低价分钟重复售卖。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
