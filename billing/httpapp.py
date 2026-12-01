@@ -11,6 +11,15 @@
   GET  /refunds/pending?contract_id=
   GET  /bills?contract_id=&usage_month=
   GET  /receipts?contract_id=&usage_month=
+
+按批次预算派工（新增，旧接口全部保留）：
+  POST /batches
+  GET  /batches
+  GET  /batches/{id}
+  GET  /tasks?batch_id=&task_id=
+  POST /dispatches
+  GET  /dispatches/{id}
+  POST /dispatches/{id}/terminal-report
   GET  /health
 """
 from __future__ import annotations
@@ -19,7 +28,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import service
+from . import batch_service, service
 from .store import connect, init_db
 
 
@@ -66,6 +75,12 @@ class BillingHandler(BaseHTTPRequestHandler):
                 raise service.BillingError(f"缺少必填字段: {key}")
             out.append(body[key])
         return out
+
+    def _strict_int(self, value, field: str) -> int:
+        # JSON 布尔也是 int 子类，且禁止小数被静默截断
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise service.BillingError(f"{field} 必须为整数")
+        return value
 
     # -- 路由 -------------------------------------------------------------
 
@@ -123,6 +138,30 @@ class BillingHandler(BaseHTTPRequestHandler):
                             )
                         },
                     )
+                elif path == "/batches":
+                    self._send(200, batch_service.list_batches(conn))
+                elif path.startswith("/batches/"):
+                    batch_id = path.split("/")[2]
+                    self._send(
+                        200, batch_service.get_batch(conn, batch_id)
+                    )
+                elif path == "/tasks":
+                    q = self._query()
+                    self._send(
+                        200,
+                        batch_service.get_task(
+                            conn, q["batch_id"], q["task_id"]
+                        ),
+                    )
+                elif path.startswith("/dispatches/"):
+                    parts = path.split("/")
+                    # /dispatches/{id} 与 /dispatches/{id}/... 均非 GET 终报入口
+                    if len(parts) == 3:
+                        self._send(
+                            200, batch_service.get_dispatch(conn, parts[2])
+                        )
+                    else:
+                        self._send(404, {"error": "not found", "path": path})
                 else:
                     self._send(404, {"error": "not found", "path": path})
         except service.BillingError as exc:
@@ -187,6 +226,76 @@ class BillingHandler(BaseHTTPRequestHandler):
                     self._send(
                         201, service.close_month(conn, contract_id, usage_month)
                     )
+                elif path == "/batches":
+                    batch_id, contract_id, usage_month, budget_cap = (
+                        self._require(
+                            body,
+                            "batch_id",
+                            "contract_id",
+                            "usage_month",
+                            "budget_cap",
+                        )
+                    )
+                    self._send(
+                        201,
+                        batch_service.create_batch(
+                            conn,
+                            batch_id,
+                            contract_id,
+                            usage_month,
+                            self._strict_int(budget_cap, "budget_cap"),
+                        ),
+                    )
+                elif path == "/dispatches":
+                    (
+                        batch_id,
+                        task_id,
+                        request_no,
+                        executor_id,
+                        minute_limit,
+                        lease_seconds,
+                    ) = self._require(
+                        body,
+                        "batch_id",
+                        "task_id",
+                        "request_no",
+                        "executor_id",
+                        "minute_limit",
+                        "lease_seconds",
+                    )
+                    result = batch_service.request_dispatch(
+                        conn,
+                        batch_id,
+                        task_id,
+                        request_no,
+                        executor_id,
+                        self._strict_int(minute_limit, "minute_limit"),
+                        self._strict_int(lease_seconds, "lease_seconds"),
+                    )
+                    # 首次获准 201；请求号幂等重发取回原凭证 200
+                    status_code = (
+                        200 if result.get("idempotent_replay") else 201
+                    )
+                    self._send(status_code, result)
+                elif path.startswith("/dispatches/") and path.endswith(
+                    "/terminal-report"
+                ):
+                    dispatch_id = path.split("/")[2]
+                    executor_id, minutes, result_value = self._require(
+                        body, "executor_id", "minutes", "result"
+                    )
+                    report = batch_service.submit_terminal_report(
+                        conn,
+                        dispatch_id,
+                        executor_id,
+                        self._strict_int(minutes, "minutes"),
+                        result_value,
+                    )
+                    # 非零用量先返回处理中（202）；零用量当场结清（200）
+                    status_code = (
+                        202 if report["status"] == "processing" else 200
+                    )
+                    self._send(status_code, report)
                 else:
                     self._send(404, {"error": "not found", "path": path})
         except service.BillingError as exc:
@@ -198,7 +307,20 @@ class BillingHandler(BaseHTTPRequestHandler):
 def make_server(db_path: str, host: str = "127.0.0.1", port: int = 8080):
     init_db(connect(db_path))
     handler = type("BoundHandler", (BillingHandler,), {"db_path": db_path})
-    return ThreadingHTTPServer((host, port), handler)
+    server = ThreadingHTTPServer((host, port), handler)
+    # 终报结算器：非零用量先返回处理中，由本线程按现有计费规则入账；
+    # 进程重启后首轮即续结 processing 终报，保证不丢已受理终报、不重复收费。
+    worker = batch_service.SettlementWorker(db_path)
+    worker.start()
+    server.settlement_worker = worker
+    original_server_close = server.server_close
+
+    def _close_with_worker() -> None:
+        worker.stop()
+        original_server_close()
+
+    server.server_close = _close_with_worker
+    return server
 
 
 def main() -> None:

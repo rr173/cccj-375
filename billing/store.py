@@ -121,6 +121,70 @@ CREATE TABLE IF NOT EXISTS refund_arrival (
     amount           INTEGER NOT NULL,
     created_at       TEXT NOT NULL
 );
+
+-- 预算批次：一批任务共享一个整数费用上限，绑定现有合约与使用月
+CREATE TABLE IF NOT EXISTS batch (
+    batch_id         TEXT PRIMARY KEY,
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    usage_month      TEXT NOT NULL,            -- YYYY-MM
+    budget_cap       INTEGER NOT NULL CHECK (budget_cap >= 0),
+    created_at       TEXT NOT NULL
+);
+
+-- 批次内任务：成功终报受理后 status=succeeded，后续不得再派工
+CREATE TABLE IF NOT EXISTS task (
+    batch_id         TEXT NOT NULL REFERENCES batch(batch_id),
+    task_id          TEXT NOT NULL,
+    -- running: 未结束（可能存在有效凭证，也可能在两次尝试之间）
+    -- succeeded: 有效凭证的成功终报已受理，任务结束
+    status           TEXT NOT NULL DEFAULT 'running'
+                        CHECK (status IN ('running', 'succeeded')),
+    succeeded_dispatch_id TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (batch_id, task_id)
+);
+
+-- 派工凭证（一次派工申请 = 一次尝试）
+CREATE TABLE IF NOT EXISTS dispatch (
+    dispatch_id      TEXT PRIMARY KEY,
+    request_no       TEXT NOT NULL UNIQUE,     -- 派工请求号，幂等键
+    batch_id         TEXT NOT NULL,
+    task_id          TEXT NOT NULL,
+    executor_id      TEXT NOT NULL,
+    minute_limit     INTEGER NOT NULL CHECK (minute_limit > 0),
+    lease_seconds    INTEGER NOT NULL CHECK (lease_seconds > 0),
+    expires_at       TEXT NOT NULL,            -- 租期截止时刻（UTC ISO）
+    -- 预留 = minute_limit * 合约两档单价中较高者；不占用低价档位
+    reserved_amount  INTEGER NOT NULL CHECK (reserved_amount >= 0),
+    -- active: 尚未受理终报（是否仍有效由 expires_at 实时判定）
+    -- reported: 终报已受理，授权停止
+    status           TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'reported')),
+    created_at       TEXT NOT NULL,
+    FOREIGN KEY (batch_id, task_id) REFERENCES task(batch_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dispatch_batch
+    ON dispatch(batch_id);
+CREATE INDEX IF NOT EXISTS idx_dispatch_task
+    ON dispatch(batch_id, task_id);
+
+-- 终报：每个派工凭证至多一份；非零用量先 processing，入账后 settled
+CREATE TABLE IF NOT EXISTS terminal_report (
+    dispatch_id      TEXT PRIMARY KEY REFERENCES dispatch(dispatch_id),
+    executor_id      TEXT NOT NULL,
+    minutes          INTEGER NOT NULL CHECK (minutes >= 0),
+    result           TEXT NOT NULL CHECK (result IN ('success', 'failure')),
+    -- processing: 已受理、等待按现有计费规则入账
+    -- settled: 已结清（零用量当场结清；非零用量生成回执后结清）
+    status           TEXT NOT NULL CHECK (status IN ('processing', 'settled')),
+    -- 受理时凭证是否仍有效（未到期）；仅有效凭证的成功终报可结束任务
+    accepted_when_valid INTEGER NOT NULL CHECK (accepted_when_valid IN (0, 1)),
+    receipt_id       TEXT,                     -- 零用量无回执
+    settled_amount   INTEGER,                  -- 结清后固定不变，退款不影响批次预算
+    created_at       TEXT NOT NULL,
+    settled_at       TEXT
+);
 """
 
 

@@ -43,6 +43,12 @@ class Conflict(BillingError):
     status = 409
 
 
+class Forbidden(BillingError):
+    """鉴权/所有权失败（如执行器提交不属于自己的凭证）。"""
+
+    status = 403
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -130,82 +136,99 @@ def book_usage(
     _validate_month(usage_month)
 
     with immediate_tx(conn):
-        contract = _ensure_contract(conn, contract_id)
-        if conn.execute(
-            "SELECT 1 FROM receipt WHERE receipt_id = ?", (receipt_id,)
-        ).fetchone():
-            raise Conflict(f"回执 {receipt_id} 已存在（幂等拒绝重复受理）")
+        return _book_usage_tx(
+            conn, receipt_id, contract_id, usage_month, minutes
+        )
 
-        _ensure_month_slots(conn, contract, usage_month)
 
-        # 只取 available 档：occupied / pending_release 均不可被占用。
-        # 按 slot_no 升序取，保证分配确定、可复跑；退款释放回来的档位
-        # 因编号较小会被优先复用。
-        free = conn.execute(
-            "SELECT slot_no FROM low_slot"
-            " WHERE contract_id = ? AND usage_month = ? AND status = 'available'"
-            " ORDER BY slot_no ASC",
-            (contract_id, usage_month),
-        ).fetchall()
-        low_n = min(minutes, len(free))
-        high_n = minutes - low_n
-        chosen = [r["slot_no"] for r in free[:low_n]]
+def _book_usage_tx(
+    conn: sqlite3.Connection,
+    receipt_id: str,
+    contract_id: str,
+    usage_month: str,
+    minutes: int,
+) -> dict[str, Any]:
+    """入账核心逻辑：必须在已开启的写事务内调用。
 
-        low_amount = low_n * contract["low_price"]
-        high_amount = high_n * contract["high_price"]
-        total = low_amount + high_amount
-        # 先插入回执（low_slot.receipt_id 有外键引用），再占用档位
+    批次终报结清复用本函数，使"真正入账时按现有计费规则"与旧接口完全一致：
+    同样的档位分配、同样的封账后调整单、同样的整数金额口径。
+    """
+    contract = _ensure_contract(conn, contract_id)
+    if conn.execute(
+        "SELECT 1 FROM receipt WHERE receipt_id = ?", (receipt_id,)
+    ).fetchone():
+        raise Conflict(f"回执 {receipt_id} 已存在（幂等拒绝重复受理）")
+
+    _ensure_month_slots(conn, contract, usage_month)
+
+    # 只取 available 档：occupied / pending_release 均不可被占用。
+    # 按 slot_no 升序取，保证分配确定、可复跑；退款释放回来的档位
+    # 因编号较小会被优先复用。
+    free = conn.execute(
+        "SELECT slot_no FROM low_slot"
+        " WHERE contract_id = ? AND usage_month = ? AND status = 'available'"
+        " ORDER BY slot_no ASC",
+        (contract_id, usage_month),
+    ).fetchall()
+    low_n = min(minutes, len(free))
+    high_n = minutes - low_n
+    chosen = [r["slot_no"] for r in free[:low_n]]
+
+    low_amount = low_n * contract["low_price"]
+    high_amount = high_n * contract["high_price"]
+    total = low_amount + high_amount
+    # 先插入回执（low_slot.receipt_id 有外键引用），再占用档位
+    conn.execute(
+        "INSERT INTO receipt(receipt_id, contract_id, usage_month, minutes,"
+        " low_allocated, high_allocated, low_amount, high_amount, total_amount,"
+        " status, cancel_kind, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'none', ?)",
+        (
+            receipt_id, contract_id, usage_month, minutes,
+            low_n, high_n, low_amount, high_amount, total, _now(),
+        ),
+    )
+    for slot_no in chosen:
+        cur = conn.execute(
+            "UPDATE low_slot SET status = 'occupied', receipt_id = ?"
+            " WHERE contract_id = ? AND usage_month = ? AND slot_no = ?"
+            " AND status = 'available'",
+            (receipt_id, contract_id, usage_month, slot_no),
+        )
+        # 串行事务下不应发生，条件更新失败说明状态异常，直接报错而非双卖。
+        if cur.rowcount != 1:
+            raise Conflict("低价档位竞争失败，请重试")
+
+    adjustment_id = None
+    closed = _is_closed(conn, contract_id, usage_month)
+    if closed:
+        # 封账后的迟来使用：原账不动，只出调整单
+        adjustment_id = f"adj-{receipt_id}"
         conn.execute(
-            "INSERT INTO receipt(receipt_id, contract_id, usage_month, minutes,"
-            " low_allocated, high_allocated, low_amount, high_amount, total_amount,"
-            " status, cancel_kind, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'none', ?)",
+            "INSERT INTO adjustment(adjustment_id, contract_id, usage_month,"
+            " kind, receipt_id, low_minutes, high_minutes, amount, created_at)"
+            " VALUES (?, ?, ?, 'late_usage', ?, ?, ?, ?, ?)",
             (
-                receipt_id, contract_id, usage_month, minutes,
-                low_n, high_n, low_amount, high_amount, total, _now(),
+                adjustment_id, contract_id, usage_month, receipt_id,
+                low_n, high_n, total, _now(),
             ),
         )
-        for slot_no in chosen:
-            cur = conn.execute(
-                "UPDATE low_slot SET status = 'occupied', receipt_id = ?"
-                " WHERE contract_id = ? AND usage_month = ? AND slot_no = ?"
-                " AND status = 'available'",
-                (receipt_id, contract_id, usage_month, slot_no),
-            )
-            # 串行事务下不应发生，条件更新失败说明状态异常，直接报错而非双卖。
-            if cur.rowcount != 1:
-                raise Conflict("低价档位竞争失败，请重试")
 
-        adjustment_id = None
-        closed = _is_closed(conn, contract_id, usage_month)
-        if closed:
-            # 封账后的迟来使用：原账不动，只出调整单
-            adjustment_id = f"adj-{receipt_id}"
-            conn.execute(
-                "INSERT INTO adjustment(adjustment_id, contract_id, usage_month,"
-                " kind, receipt_id, low_minutes, high_minutes, amount, created_at)"
-                " VALUES (?, ?, ?, 'late_usage', ?, ?, ?, ?, ?)",
-                (
-                    adjustment_id, contract_id, usage_month, receipt_id,
-                    low_n, high_n, total, _now(),
-                ),
-            )
-
-        result = {
-            "receipt_id": receipt_id,
-            "contract_id": contract_id,
-            "usage_month": usage_month,
-            "minutes": minutes,
-            "low_allocated": low_n,
-            "high_allocated": high_n,
-            "low_amount": low_amount,
-            "high_amount": high_amount,
-            "total_amount": total,
-            "low_slot_numbers": chosen,
-            "already_closed": closed,
-            "adjustment_id": adjustment_id,
-        }
-        return dict(result)
+    result = {
+        "receipt_id": receipt_id,
+        "contract_id": contract_id,
+        "usage_month": usage_month,
+        "minutes": minutes,
+        "low_allocated": low_n,
+        "high_allocated": high_n,
+        "low_amount": low_amount,
+        "high_amount": high_amount,
+        "total_amount": total,
+        "low_slot_numbers": chosen,
+        "already_closed": closed,
+        "adjustment_id": adjustment_id,
+    }
+    return dict(result)
 
 
 # ---------------------------------------------------------------------------
