@@ -228,6 +228,15 @@ def _book_usage_tx(
         "already_closed": closed,
         "adjustment_id": adjustment_id,
     }
+
+    # 对公汇款核销钩子：封账后迟到的正金额回执立即成为账项并参与核销；
+    # 未封账回执等封账时由 close_month 统一成账。批次终报复用本函数，
+    # 因此派工结算产生的回执走完全相同的账项/核销口径。
+    from . import remittance
+
+    remittance.on_usage_receipt_booked_tx(
+        conn, receipt_id, contract_id, total, closed
+    )
     return dict(result)
 
 
@@ -330,6 +339,12 @@ def cancel_receipt(
             (cancel_kind, _now(), refund_draft_id, receipt_id),
         )
 
+        # 对公汇款核销钩子：撤销回执即撤销其账项——占用金额分别退回原汇款
+        # 余额，并在同一事务内按统一顺序核销其他账项。
+        from . import remittance
+
+        recon = remittance.on_receipt_cancelled_tx(conn, receipt)
+
         return {
             "receipt_id": receipt_id,
             "cancel_kind": cancel_kind,
@@ -341,6 +356,7 @@ def cancel_receipt(
             "pending_slot_numbers": slot_nos if closed else [],
             "refund_draft_id": refund_draft_id,
             "already_closed": closed,
+            "reconciliation": recon,
         }
 
 
@@ -460,6 +476,12 @@ def close_month(
                 rows["low_minutes"], rows["high_minutes"], rows["total_amount"],
             ),
         )
+        # 封账即把该月每张正金额在册回执固化为一笔应收账项，
+        # 并立即用合约内现有汇款可用余额按规则核销（同一事务）。
+        from . import remittance
+
+        remittance.on_month_closed_tx(conn, contract_id, usage_month)
+
         bill = conn.execute(
             "SELECT * FROM bill WHERE contract_id = ? AND usage_month = ?",
             (contract_id, usage_month),

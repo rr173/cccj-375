@@ -6,4 +6,6 @@ python3 -m unittest \
     tests.test_exact_amount \
     tests.test_concurrency \
     tests.test_batch_dispatch \
-    tests.test_batch_http -v
+    tests.test_batch_http \
+    tests.test_remittance \
+    tests.test_remittance_http -v

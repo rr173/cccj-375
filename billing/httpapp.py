@@ -12,6 +12,17 @@
   GET  /bills?contract_id=&usage_month=
   GET  /receipts?contract_id=&usage_month=
 
+对公汇款核销（新增，旧接口全部保留）：
+  POST /remittances            登记银行到账 {contract_id, bank_serial, amount}
+  POST /remittance-arrivals    同上（别名）
+  POST /remittance-reversals   登记银行冲回 {bank_serial, original_serial, amount}
+  POST /remittance-reversal    同上（别名）
+  GET  /remittances?contract_id=   每笔汇款实收净额/未核销余额/当前去向
+  GET  /receivables?contract_id=   每笔账项欠款与当前资金来源
+  GET  /recon-entries?contract_id= 逐笔核销/撤回台账（金额/原汇款/账项/原因）
+  GET  /recon-ledger?contract_id=  台账别名
+  GET  /reconciliation?contract_id= 上述三份数据的一致快照与合计恒等式
+
 按批次预算派工（新增，旧接口全部保留）：
   POST /batches
   GET  /batches
@@ -28,7 +39,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import batch_service, service
+from . import batch_service, remittance, service
 from .store import connect, init_db
 
 
@@ -138,6 +149,46 @@ class BillingHandler(BaseHTTPRequestHandler):
                             )
                         },
                     )
+                elif path == "/remittances":
+                    q = self._query()
+                    cid = q.get("contract_id")
+                    if not cid:
+                        raise service.BillingError("缺少必填字段: contract_id")
+                    self._send(
+                        200,
+                        {"remittances": remittance.get_remittances(conn, cid)},
+                    )
+                elif path == "/receivables" or path == "/receivable-items":
+                    q = self._query()
+                    cid = q.get("contract_id")
+                    if not cid:
+                        raise service.BillingError("缺少必填字段: contract_id")
+                    self._send(
+                        200,
+                        {"receivables": remittance.get_receivables(conn, cid)},
+                    )
+                elif path in (
+                    "/recon-entries", "/recon-ledger", "/remittance-ledger",
+                    "/write-offs", "/writeoffs",
+                ):
+                    q = self._query()
+                    self._send(
+                        200,
+                        {
+                            "entries": remittance.list_ledger_entries(
+                                conn, q.get("contract_id")
+                            )
+                        },
+                    )
+                elif path in ("/reconciliation", "/reconciliations"):
+                    q = self._query()
+                    cid = q.get("contract_id")
+                    if not cid:
+                        raise service.BillingError("缺少必填字段: contract_id")
+                    self._send(
+                        200,
+                        remittance.get_reconciliation_snapshot(conn, cid),
+                    )
                 elif path == "/batches":
                     self._send(200, batch_service.list_batches(conn))
                 elif path.startswith("/batches/"):
@@ -225,6 +276,69 @@ class BillingHandler(BaseHTTPRequestHandler):
                     )
                     self._send(
                         201, service.close_month(conn, contract_id, usage_month)
+                    )
+                elif path in (
+                    "/remittances", "/remittance-arrivals",
+                    "/remittance-arrival",
+                ):
+                    contract_id = body.get("contract_id")
+                    bank_serial = (
+                        body.get("bank_serial")
+                        or body.get("bank_serial_no")
+                        or body.get("serial_no")
+                        or body.get("serial")
+                    )
+                    amount = body.get("amount")
+                    if contract_id is None or bank_serial is None or amount is None:
+                        raise service.BillingError(
+                            "缺少必填字段: contract_id, bank_serial, amount"
+                        )
+                    result = remittance.register_arrival(
+                        conn,
+                        contract_id,
+                        bank_serial,
+                        self._strict_int(amount, "amount"),
+                    )
+                    # 原样重发返回 200 与原登记结果；首次受理 201
+                    self._send(
+                        200 if result.get("idempotent_replay") else 201,
+                        result,
+                    )
+                elif path in (
+                    "/remittance-reversals",
+                    "/remittance-reversal",
+                ):
+                    bank_serial = (
+                        body.get("bank_serial")
+                        or body.get("bank_serial_no")
+                        or body.get("serial_no")
+                        or body.get("serial")
+                    )
+                    original_serial = (
+                        body.get("original_serial")
+                        or body.get("original_bank_serial")
+                        or body.get("original_bank_serial_no")
+                        or body.get("original_serial_no")
+                        or body.get("original")
+                    )
+                    amount = body.get("amount")
+                    if (
+                        bank_serial is None
+                        or original_serial is None
+                        or amount is None
+                    ):
+                        raise service.BillingError(
+                            "缺少必填字段: bank_serial, original_serial, amount"
+                        )
+                    result = remittance.register_reversal(
+                        conn,
+                        bank_serial,
+                        original_serial,
+                        self._strict_int(amount, "amount"),
+                    )
+                    self._send(
+                        200 if result.get("idempotent_replay") else 201,
+                        result,
                     )
                 elif path == "/batches":
                     batch_id, contract_id, usage_month, budget_cap = (

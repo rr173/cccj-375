@@ -185,6 +185,71 @@ CREATE TABLE IF NOT EXISTS terminal_report (
     created_at       TEXT NOT NULL,
     settled_at       TEXT
 );
+
+-- 对公汇款银行登记：到账与冲回共用同一流水号空间（bank_serial 全局唯一）。
+-- 到账 kind='arrival'；冲回 kind='reversal' 且 original_serial 指向原到账流水。
+-- seq 为全量登记的单调顺序：核销时汇款按到账首次登记顺序排序。
+CREATE TABLE IF NOT EXISTS bank_txn (
+    bank_serial      TEXT PRIMARY KEY,         -- 本次登记的独立银行流水号（幂等键）
+    txn_kind         TEXT NOT NULL CHECK (txn_kind IN ('arrival', 'reversal')),
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    amount           INTEGER NOT NULL CHECK (amount > 0),  -- 正整数金额
+    original_serial  TEXT REFERENCES bank_txn(bank_serial), -- 冲回必填：原汇款流水
+    seq              INTEGER NOT NULL UNIQUE,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_original
+    ON bank_txn(original_serial);
+CREATE INDEX IF NOT EXISTS idx_bank_contract_seq
+    ON bank_txn(contract_id, seq);
+
+-- 应收账项：每张正金额用量回执在所属月封账时生成一行；封账后迟到的正金额
+-- 回执入账即生成；撤销回执时其账项置 cancelled（已占用核销全部撤回）。
+-- 一行账项对应一张回执（receipt_id 主键即唯一约束）。
+CREATE TABLE IF NOT EXISTS receivable_item (
+    receipt_id       TEXT PRIMARY KEY REFERENCES receipt(receipt_id),
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    usage_month      TEXT NOT NULL,            -- YYYY-MM，核销排序第一键
+    amount           INTEGER NOT NULL CHECK (amount > 0),  -- 账项面额 = 回执正金额
+    -- active: 仍欠款；cancelled: 回执已撤销，账项撤销
+    status           TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'cancelled')),
+    -- month_closed: 封账时批量生成；late_after_close: 封账后迟到即生成；
+    -- legacy_backfill: 旧库开通功能时补登
+    created_reason   TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    cancelled_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_receivable_order
+    ON receivable_item(contract_id, status, usage_month, receipt_id);
+
+-- 核销台账（只追加）：writeoff=一笔核销（汇款 -> 账项，金额可拆分）；
+-- withdraw=一笔撤回（指向被部分/全部撤回的 writeoff 分录）。
+-- 当前有效核销 = 同 remittance/receivable 的 writeoff 金额减 withdraw 金额；
+-- 余额如何由核销、撤回、再次核销形成，全部可从本表逐笔还原。
+CREATE TABLE IF NOT EXISTS recon_ledger (
+    entry_id         TEXT PRIMARY KEY,         -- RECON-<seq>
+    contract_id      TEXT NOT NULL REFERENCES contract(contract_id),
+    entry_type       TEXT NOT NULL CHECK (entry_type IN ('writeoff', 'withdraw')),
+    remittance_serial TEXT NOT NULL REFERENCES bank_txn(bank_serial), -- 原汇款流水
+    receivable_id    TEXT NOT NULL REFERENCES receivable_item(receipt_id), -- 账项=回执号
+    amount           INTEGER NOT NULL CHECK (amount > 0),
+    -- withdraw 专用：被撤回的核销分录（同一 writeoff 可被多条 withdraw 部分撤回）
+    reverses_entry_id TEXT REFERENCES recon_ledger(entry_id),
+    -- 触发原因：remittance_arrival / month_closed / late_after_close /
+    --          receivable_cancelled / bank_reversal
+    reason           TEXT NOT NULL,
+    -- 触发事件标识：银行流水号 或 回执号 或 使用月
+    trigger_serial   TEXT,
+    seq              INTEGER NOT NULL UNIQUE,  -- 全局分录顺序；LIFO 取最新核销
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_rem_seq
+    ON recon_ledger(remittance_serial, seq);
+CREATE INDEX IF NOT EXISTS idx_ledger_recv_seq
+    ON recon_ledger(receivable_id, seq);
+CREATE INDEX IF NOT EXISTS idx_ledger_contract
+    ON recon_ledger(contract_id, entry_type);
 """
 
 
@@ -199,16 +264,42 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # 对公汇款核销功能开通/重启：为旧库补登"已封账、未撤销的正金额回执"账项。
+    # 回填本身幂等（receivable_item 主键冲突跳过），且此时新表中尚无汇款，
+    # 不需要触发核销；首个汇款登记时会按统一规则完成首次核销。
+    from . import remittance
+
+    remittance.backfill_legacy_receivables(conn)
 
 
 @contextmanager
 def immediate_tx(conn: sqlite3.Connection):
     """开启立即写事务。
 
-    BEGIN IMMEDIATE 立刻获取 RESERVED 锁，并发的记账/撤销/退款到账请求
-    在入口处串行化，配合 low_slot 主键与条件更新，杜绝低价分钟重复售卖。
+    BEGIN IMMEDIATE 立刻获取 RESERVED 锁，并发的记账/撤销/退款到账/汇款
+    登记请求在入口处串行化，配合 low_slot 主键与条件更新，杜绝低价分钟重复售卖；
+    汇款核销的"事件落库 + 核销/撤回分录"也在同一事务内，不会看到半笔核销。
     """
     conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def read_tx(conn: sqlite3.Connection):
+    """开启一致性读事务：一次查询组装多份 DTO 时看到同一快照。
+
+    可重入：外层（如 get_reconciliation_snapshot）已开启读事务时，
+    内层查询直接参与同一快照，不再重复 BEGIN/COMMIT。
+    """
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
     try:
         yield
         conn.execute("COMMIT")
