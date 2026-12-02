@@ -23,6 +23,16 @@
   GET  /recon-ledger?contract_id=  台账别名
   GET  /reconciliation?contract_id= 上述三份数据的一致快照与合计恒等式
 
+合约订阅欠款告警（新增，旧接口全部保留）：
+  POST /alert-subscriptions             建订阅 {subscription_id, contract_id,
+                                           callback_url, upper_threshold, lower_threshold}
+  POST /alert-subscriptions/disable     停用（body 带 subscription_id，别名）
+  POST /alert-subscriptions/{id}/disable 停用订阅（幂等）
+  POST /alert-subscriptions/{id}/enable   重新启用（按当时欠款重置初态，不发通知）
+  GET  /alert-subscriptions[?contract_id=&status=] 订阅列表（实时欠款/投递计数）
+  GET  /alert-subscriptions/{id}         订阅详情
+  GET  /alert-notifications[?subscription_id=&contract_id=] 通知队列与投递状态
+
 按批次预算派工（新增，旧接口全部保留）：
   POST /batches
   GET  /batches
@@ -39,7 +49,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import batch_service, remittance, service
+from . import alerting, batch_service, remittance, service
 from .store import connect, init_db
 
 
@@ -92,6 +102,53 @@ class BillingHandler(BaseHTTPRequestHandler):
         if isinstance(value, bool) or not isinstance(value, int):
             raise service.BillingError(f"{field} 必须为整数")
         return value
+
+    def _pick(self, body: dict, canonical: str, *aliases: str):
+        """取字段：规范名优先，其次常见别名；都缺失则按规范名报缺字段。"""
+        if canonical in body and body[canonical] is not None:
+            return body[canonical]
+        for key in aliases:
+            if key in body and body[key] is not None:
+                return body[key]
+        raise service.BillingError(f"缺少必填字段: {canonical}")
+
+    def _create_alert_subscription(self, conn, body: dict) -> dict:
+        subscription_id = self._pick(
+            body, "subscription_id", "sub_id", "subscription", "id"
+        )
+        contract_id = self._pick(body, "contract_id", "contract")
+        callback_url = self._pick(
+            body,
+            "callback_url",
+            "webhook_url",
+            "notify_url",
+            "callback",
+            "url",
+        )
+        upper_threshold = self._pick(
+            body,
+            "upper_threshold",
+            "upper_limit",
+            "upper",
+            "alert_threshold",
+            "max_arrears",
+        )
+        lower_threshold = self._pick(
+            body,
+            "lower_threshold",
+            "lower_limit",
+            "lower",
+            "recovery_threshold",
+            "min_arrears",
+        )
+        return alerting.create_subscription(
+            conn,
+            subscription_id,
+            contract_id,
+            callback_url,
+            self._strict_int(upper_threshold, "upper_threshold"),
+            self._strict_int(lower_threshold, "lower_threshold"),
+        )
 
     # -- 路由 -------------------------------------------------------------
 
@@ -189,6 +246,34 @@ class BillingHandler(BaseHTTPRequestHandler):
                         200,
                         remittance.get_reconciliation_snapshot(conn, cid),
                     )
+                elif path in ("/alert-subscriptions", "/subscriptions"):
+                    q = self._query()
+                    self._send(
+                        200,
+                        alerting.list_subscriptions(
+                            conn,
+                            contract_id=q.get("contract_id"),
+                            status=q.get("status"),
+                        ),
+                    )
+                elif path.startswith("/alert-subscriptions/") or path.startswith(
+                    "/subscriptions/"
+                ):
+                    sub_id = path.split("/")[2]
+                    self._send(200, alerting.get_subscription(conn, sub_id))
+                elif path == "/alert-notifications":
+                    q = self._query()
+                    self._send(
+                        200,
+                        alerting.list_notifications(
+                            conn,
+                            subscription_id=q.get("subscription_id"),
+                            contract_id=q.get("contract_id"),
+                        ),
+                    )
+                elif path.startswith("/alert-notifications/"):
+                    nid = path.split("/")[2]
+                    self._send(200, alerting.get_notification(conn, nid))
                 elif path == "/batches":
                     self._send(200, batch_service.list_batches(conn))
                 elif path.startswith("/batches/"):
@@ -340,6 +425,43 @@ class BillingHandler(BaseHTTPRequestHandler):
                         200 if result.get("idempotent_replay") else 201,
                         result,
                     )
+                elif path in ("/alert-subscriptions", "/subscriptions"):
+                    self._send(
+                        201, self._create_alert_subscription(conn, body)
+                    )
+                elif path == "/alert-subscriptions/disable":
+                    # 别名入口：{"subscription_id": "..."}（也接受 id/subscription）
+                    subscription_id = (
+                        body.get("subscription_id")
+                        or body.get("id")
+                        or body.get("subscription")
+                    )
+                    if not subscription_id:
+                        raise service.BillingError(
+                            "缺少必填字段: subscription_id"
+                        )
+                    self._send(
+                        200,
+                        alerting.disable_subscription(conn, str(subscription_id)),
+                    )
+                elif (
+                    path.startswith("/alert-subscriptions/")
+                    or path.startswith("/subscriptions/")
+                ) and path.endswith("/disable"):
+                    subscription_id = path.split("/")[2]
+                    self._send(
+                        200,
+                        alerting.disable_subscription(conn, subscription_id),
+                    )
+                elif (
+                    path.startswith("/alert-subscriptions/")
+                    or path.startswith("/subscriptions/")
+                ) and path.endswith("/enable"):
+                    subscription_id = path.split("/")[2]
+                    self._send(
+                        200,
+                        alerting.enable_subscription(conn, subscription_id),
+                    )
                 elif path == "/batches":
                     batch_id, contract_id, usage_month, budget_cap = (
                         self._require(
@@ -418,7 +540,12 @@ class BillingHandler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"参数类型错误: {exc}"})
 
 
-def make_server(db_path: str, host: str = "127.0.0.1", port: int = 8080):
+def make_server(
+    db_path: str,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    alert_options: dict | None = None,
+):
     init_db(connect(db_path))
     handler = type("BoundHandler", (BillingHandler,), {"db_path": db_path})
     server = ThreadingHTTPServer((host, port), handler)
@@ -427,13 +554,22 @@ def make_server(db_path: str, host: str = "127.0.0.1", port: int = 8080):
     worker = batch_service.SettlementWorker(db_path)
     worker.start()
     server.settlement_worker = worker
+    # 欠款告警投递器：随服务自行投递；节奏参数可由调用方注入（测试/验证），
+    # 缺省读 BILLING_ALERT_* 环境变量，再缺省用生产节奏。多进程共用库时
+    # 条件认领 + 租约保证每订阅 FIFO 与跨进程不重复尝试。
+    if alert_options is None:
+        alert_options = alerting.worker_options_from_env()
+    alert_worker = alerting.AlertDeliveryWorker(db_path, **alert_options)
+    alert_worker.start()
+    server.alert_worker = alert_worker
     original_server_close = server.server_close
 
-    def _close_with_worker() -> None:
+    def _close_with_workers() -> None:
+        alert_worker.stop()
         worker.stop()
         original_server_close()
 
-    server.server_close = _close_with_worker
+    server.server_close = _close_with_workers
     return server
 
 

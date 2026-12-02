@@ -3,6 +3,9 @@
 按"每结算月 N 个低价分钟、超出部分高价"计费的记账/封账/撤销/模拟退款服务，
 并提供**按批次预算派工**能力：一批任务共享整数费用上限，执行器失联可换人重试，
 每次尝试先按高价档预留预算、终报后按实际入账金额替代预留。
+在对公汇款核销之上还提供**合约订阅欠款告警**：双阈值状态机按每次账务提交后的
+有效应收未核销合计判断，经 HTTP 回调向催收系统投递有顺序、可去重、失败重试的
+alert/recovery 通知，重启与多进程共库保序。
 分钟、价格、金额全部为整数；仅依赖 Python 3.11 标准库（含 HTTP 服务与 SQLite）。
 
 ## 运行
@@ -11,12 +14,18 @@
 # 启动 HTTP 服务（内置终报结算后台线程）
 python3 -m billing.httpapp --db /tmp/billing.db --host 127.0.0.1 --port 8080
 
-# 一键复跑全部用例（精金额规则 + 真实线程并发 + 批次派工 + 对公汇款核销）
+# 一键复跑全部用例（精金额 + 并发 + 批次派工 + 汇款核销 + 欠款告警）
 ./run_tests.sh
 # 或
 python3 -m unittest tests.test_exact_amount tests.test_concurrency \
     tests.test_batch_dispatch tests.test_batch_http \
-    tests.test_remittance tests.test_remittance_http -v
+    tests.test_remittance tests.test_remittance_http \
+    tests.test_alerting tests.test_alert_http -v
+
+# 欠款告警端到端可复跑验证（自启临时计费服务 + 本地接收端，36 项断言）
+python3 tools/alert_verify.py
+# 手工演示用本地接收端（JSONL 留痕，支持 --fail-first/--delay 故障注入）
+python3 tools/alert_receiver.py --port 9090 --log /tmp/alert-callbacks.jsonl
 ```
 
 ## 需求 → 设计对照
@@ -36,6 +45,14 @@ python3 -m unittest tests.test_exact_amount tests.test_concurrency \
 | 回执封账成账项、迟到即账、撤销销账 | `receivable_item` 一行一回执；钩子挂在 `close_month`/`_book_usage_tx`/`cancel_receipt`，批次结算同路径；旧库 `init_db` 幂等回填 |
 | 核销顺序/可拆分/旧核销不重排 | `recon_ledger` 只追加；引擎按汇款登记 seq、账项月+回执号贪心追加 writeoff；撤回以 withdraw 分录冲减并触发再核销 |
 | 查汇款净额/未核销余额、账项欠款/来源、逐笔核销撤回原因 | `GET /remittances`、`GET /receivables`、`GET /recon-entries`、`GET /reconciliation` 一致快照 + `check_invariants` 恒等式自检 |
+| 按合约订阅欠款告警（上限/下限双阈值、初态静默） | `alert_subscription` 记录订阅编号/合约/接收地址/两整数阈值（上限>下限、下限≥0）；创建时按当时欠款定 `normal/alert` 初态且不发通知 |
+| 只在跨阈值边界时发 alert/recovery，迟滞带不重复 | `alerting.evaluate_contract_tx` 挂在每个账务事务末尾：normal 且欠款≥上限→alert；alert 且欠款≤下限→recovery；同一提交只按最终欠款判定一次 |
+| 封账/迟到用量(含派工结算)/撤销/汇款/冲回全部触发 | 五个事务钩子（`month_closed/late_after_close/receivable_cancelled/remittance_arrival/bank_reversal`）统一调用评估；批次结算复用 `_book_usage_tx` 同路径 |
+| 通知稳定编号、内容固定、可去重 | `alert_notification` 每行一条跃迁；`NTF-<全局seq>` 稳定编号 + `payload_json` 固定字节；重试只重发同一内容，附 `X-Alert-Notification-Id` 头 |
+| 同订阅有序、失败有间隔重试、2xx 后才下一条 | 队首认领（最小 `sub_seq` 未 delivered）+ 条件 UPDATE；超时/连接失败/非 2xx 指数退避重试；收到 2xx 才标记 delivered 并放行下一条 |
+| 重启/多进程共用库仍保序、不重复并发投递 | 认领带 `locked_by/locked_at` 租约；跨进程条件认领互斥，崩溃锁过期可接管；不同订阅各有队首、投递线程并发互不阻塞 |
+| HTTP 停用订阅 | `POST /alert-subscriptions/{id}/disable`（或 `/alert-subscriptions/disable` body）；停用后评估跳过；已入队通知按行内 `callback_url` 快照继续投递 |
+| 本地接收端可复跑验证 + 调用说明 | `tools/alert_receiver.py`（JSONL 接收端/故障注入）、`tools/alert_verify.py`（36 项端到端断言）、`tests/test_alerting.py` + `tests/test_alert_http.py`（21 组用例） |
 
 ## 低价分钟状态机
 
@@ -80,6 +97,15 @@ python3 -m unittest tests.test_exact_amount tests.test_concurrency \
 | `GET /recon-entries?contract_id=` | 逐笔**核销/撤回**台账：金额、原汇款、账项、触发原因、关联被撤回分录 | 200 |
 | `GET /recon-ledger?contract_id=` | 台账别名 | 200 |
 | `GET /reconciliation?contract_id=` | 上述三份数据的**同一一致性快照** + 合计恒等式 | 200 / 404 |
+| `POST /alert-subscriptions` | 建欠款告警订阅 `{subscription_id, contract_id, callback_url, upper_threshold, lower_threshold}`（整数，上限>下限，下限≥0）；返回初态 `state` 与当时 `current_arrears`，**不发通知** | 201 / 400 参数 / 404 合约 / 409 订阅重复 |
+| `POST /alert-subscriptions/{id}/disable` | 停用订阅（幂等）；停用后不再产生新通知，已入队通知继续投递原地址 | 200 / 404 |
+| `POST /alert-subscriptions/disable` | 停用别名入口，body `{"subscription_id":"..."}` | 200 / 400 / 404 |
+| `POST /alert-subscriptions/{id}/enable` | 重新启用：按当前欠款重置初态（不发通知） | 200 / 404 |
+| `GET /alert-subscriptions?contract_id=&status=` | 订阅列表：状态机态、启用状态、实时欠款、通知总数/已送达/待投递计数 | 200 |
+| `GET /alert-subscriptions/{id}` | 单个订阅详情 | 200 / 404 |
+| `GET /alert-notifications?subscription_id=&contract_id=` | 通知队列（按订阅内序号）：稳定编号、类型、触发欠款、原因、固定 payload、投递状态/尝试次数/最近错误 | 200 |
+| `GET /alert-notifications/{id}` | 单条通知详情（含解析后的 `payload`） | 200 / 404 |
+| `/subscriptions...` | 上述 `/alert-subscriptions...` 的同义别名（建/查/停用/启用） | 同上 |
 
 ### 最新应付口径
 
@@ -202,6 +228,157 @@ curl -s 'localhost:8080/recon-entries?contract_id=C1'
 curl -s 'localhost:8080/reconciliation?contract_id=C1'
 ```
 
+## 合约订阅欠款告警
+
+财务不必再盯着核销查询：为合约建立欠款订阅后，计费服务在每次账务事务提交的
+最终欠款上跑双阈值状态机，把**有顺序、可去重**的 alert/recovery 通知通过
+HTTP 回调推给催收系统；投递由服务进程内的后台投递器自行完成，失败按间隔重试。
+
+### 口径与状态机
+
+- 订阅字段：`subscription_id`（调用方提供的稳定编号）、`contract_id`、
+  `callback_url`（http/https 接收地址）、`upper_threshold`、`lower_threshold`
+  （两个整数；**上限严格大于下限，下限可为 0**，布尔/小数/字符串拒绝）。
+- 欠款 = 该合约**当前有效应收**（`receivable_item.status='active'`）的
+  `面额 − 有效核销净额` 合计，与 `GET /reconciliation` 的
+  `totals.receivable_outstanding` 同口径；已撤销账项不计。
+- 建订阅（或重新启用）时用**当时**欠款定初态：`欠款 ≥ 上限 → alert`，
+  否则 `normal`；**这一步不发通知**。
+- 之后每个账务写事务末尾（与核销引擎同一 `BEGIN IMMEDIATE` 事务，在提交前
+  对最终数据评估一次）：
+
+```
+ normal ── 欠款 ≥ upper ──▶ alert    （产生一条 type=alert 通知）
+ alert  ── 欠款 ≤ lower ──▶ normal   （产生一条 type=recovery 通知）
+ 两阈值之间为迟滞带，不跃迁、不通知
+```
+
+- 判定覆盖全部要求的事务来源，原因码与核销台账一致：
+  `month_closed`（封账成账）、`late_after_close`（封账后迟到用量，**含派工
+  后台结算**——批次结清复用 `_book_usage_tx`）、`receivable_cancelled`
+  （回执撤销销账重核）、`remittance_arrival`（汇款到账）、`bank_reversal`
+  （银行冲回撤回/补核）。模拟退款到账只释放低价档位、不动核销与欠款，不触发。
+- 一个提交内"先撤回再补核销"（冲回/撤销的既有流程）只在事务末尾评估一次，
+  中间欠款不可见；事务回滚则通知一并回滚。相邻两次提交各自评估，即使背靠背
+  快速跨过两个阈值，也会留下 `sub_seq=1,2` 两条通知（服务层
+  `test_04` 与 HTTP `test_01/verify 场景1` 覆盖）。
+
+### 通知报文（POST 到 callback_url）
+
+每条通知一行 `alert_notification`，稳定编号 `notification_id = NTF-<全局序号>`
+（重试不变），`payload_json` 在产生时固化，重试逐字节重发。请求头另带
+`X-Alert-Notification-Id / X-Alert-Subscription-Id / X-Alert-Event-Type`。
+
+```json
+{
+  "notification_id": "NTF-0000000001",
+  "subscription_id": "SUB-FIN-01",
+  "contract_id": "C-ALERT",
+  "type": "alert",
+  "arrears_amount": 100,
+  "upper_threshold": 80,
+  "lower_threshold": 20,
+  "reason": "month_closed",
+  "reason_desc": "月份封账形成应收账项，欠款变动",
+  "trigger_ref": "2026-12",
+  "sequence": 1,
+  "occurred_at": "2026-12-02T04:43:25.368784+00:00",
+  "event_type": "alert",
+  "outstanding_amount": 100
+}
+```
+
+接收方应以 `notification_id` 去重（同一编号可能因重试/进程接管被多次投递，
+内容完全相同）；对每条通知返回 **2xx** 即视为送达。
+
+### 顺序、重试与多进程
+
+- **每订阅严格 FIFO**：投递调度器只认领该订阅 `MIN(sub_seq)` 且未
+  `delivered` 的队首；认领用条件 UPDATE 置 `delivering + locked_by +
+  locked_at`；只有收到 2xx 才置 `delivered`，下一条才会成为队首。
+- **失败重试**：连接失败、超时、非 2xx（含 500）都把消息退回 `pending` 并按
+  指数退避（默认基数 0.5s、上限 10s；可用环境变量调小）重试**同一编号、
+  同一内容**；`attempts/last_error/next_attempt_at` 全部落库可查。
+- **跨进程/重启**：所有状态在同一 SQLite 库；认领条件包含
+  `pending 且到期` 或 `delivering 且锁租约过期`（默认 30s），因此多个服务
+  进程共用库时一条通知同一时刻只被一个投递者尝试；进程崩溃后租约过期可被
+  其他进程或重启后的投递器接管，订阅顺序不破坏（`test_07` 重启、
+  `test_08` 两个真实子进程共库、服务层 `test_10` 认领互斥）。
+- **并发不互相阻塞**：调度线程认领后为每条通知派一个守护投递线程做 HTTP；
+  不同订阅并发投递，某个接收端慢/故障只阻塞该订阅自己的队首；账务请求由
+  `ThreadingHTTPServer` 请求线程处理，与投递线程完全隔离
+  （`test_03b/test_06`）。
+- **停用**：`POST /alert-subscriptions/{id}/disable` 后评估只选 `active`
+  订阅，不再产生新通知；停用前已落库的通知不取消，且 `callback_url` 在
+  通知行内有快照，仍投送到订阅时的原地址，队列排空不受订阅状态影响。
+  重新启用（`/enable`）按当时欠款重置初态、不补通知。不同订阅独立判断、
+  独立队列。
+
+投递节奏可用环境变量调整（服务启动时读取；测试/验证脚本直接注入更快的参数）：
+`BILLING_ALERT_POLL`（调度间隔秒，默认 0.1）、
+`BILLING_ALERT_RETRY_BASE`（退避基数，默认 0.5）、
+`BILLING_ALERT_RETRY_MAX`（退避上限，默认 10）、
+`BILLING_ALERT_HTTP_TIMEOUT`（单次 HTTP 超时，默认 8）、
+`BILLING_ALERT_LOCK_STALE`（认领租约秒，默认 30）。
+
+### 手工复跑：本地接收端 + 订阅/停用调用
+
+终端 1 启动本地接收端（回调追加到 JSONL，可用 `--fail-first N` 制造前 N 次
+非 2xx 以观察重试去重）：
+
+```bash
+python3 tools/alert_receiver.py --host 127.0.0.1 --port 9090 \
+    --log /tmp/alert-callbacks.jsonl
+# 想观察重试：python3 tools/alert_receiver.py --port 9090 \
+#   --log /tmp/alert-retry.jsonl --fail-first 2 --fail-status 500
+```
+
+终端 2 启动计费服务：
+
+```bash
+python3 -m billing.httpapp --db /tmp/billing-alert.db --host 127.0.0.1 --port 8080
+```
+
+终端 3 走完整链路（价格 1/1、配额 0，100 分钟回执金额恰为 100）：
+
+```bash
+# 1) 建合约
+curl -s -X POST localhost:8080/contracts \
+  -d '{"contract_id":"C-ALERT","low_price":1,"high_price":1,"low_quota":0}'
+
+# 2) 建订阅：上限 80、下限 20；此刻欠款 0 -> 初态 normal，不发通知
+curl -s -X POST localhost:8080/alert-subscriptions \
+  -d '{"subscription_id":"SUB-FIN-01","contract_id":"C-ALERT",
+       "callback_url":"http://127.0.0.1:9090/callbacks",
+       "upper_threshold":80,"lower_threshold":20}'
+
+# 3) 受理 100 分钟回执并封账：欠款 100 >= 80 -> 接收端收到 alert(NTF-...)
+curl -s -X POST localhost:8080/usage-receipts \
+  -d '{"receipt_id":"r-a","contract_id":"C-ALERT","usage_month":"2026-12","minutes":100}'
+curl -s -X POST localhost:8080/months/close \
+  -d '{"contract_id":"C-ALERT","usage_month":"2026-12"}'
+
+# 4) 登记汇款 100：核销后欠款 0 <= 20 -> 接收端收到 recovery
+curl -s -X POST localhost:8080/remittances \
+  -d '{"contract_id":"C-ALERT","bank_serial":"B-A","amount":100}'
+
+# 5) 查询通知队列与投递状态（attempts/delivery_status/last_error）
+curl -s 'localhost:8080/alert-notifications?subscription_id=SUB-FIN-01'
+
+# 6) 停用订阅（幂等）：此后欠款再变化也不再产生新通知；
+#    停用前已产生但未送达的通知仍会重试到原地址
+curl -s -X POST localhost:8080/alert-subscriptions/SUB-FIN-01/disable
+# 等价别名：curl -s -X POST localhost:8080/alert-subscriptions/disable \
+#   -d '{"subscription_id":"SUB-FIN-01"}'
+```
+
+接收端留痕在 `/tmp/alert-callbacks.jsonl`（每行一条记录，含完整 `body` 与
+`response_status`）；`curl -s localhost:9090/__control/state` 可看故障规则。
+上面的 curl 示例使用固定编号与 `/tmp/billing-alert.db`，重复手工执行前先
+`rm -f /tmp/billing-alert.db*`（或换用新的合约/订阅编号）；**可复跑验证**请用
+`python3 tools/alert_verify.py`（每次临时目录 + 随机端口 + 快速重试节奏）或
+`./run_tests.sh`（含 21 组告警用例的完整回归）。
+
 ## 代码结构
 
 ```
@@ -212,7 +389,9 @@ billing/
   remittance.py   # 对公汇款登记/冲回、账项与核销台账、顺序核销引擎、LIFO 撤回、
                   # 旧库回填、查询快照与不变量自检
   batch_service.py# 批次/任务/派工凭证/终报领域规则与后台结算器
-  httpapp.py      # 标准库 ThreadingHTTPServer 适配层（挂载结算器与核销路由）
+  alerting.py     # 订阅/通知表领域服务：欠款口径、双阈值状态机评估钩子、
+                  # 稳定编号与固定载荷、AlertDeliveryWorker 有序重试投递器
+  httpapp.py      # 标准库 ThreadingHTTPServer 适配层（挂载结算器、核销与告警路由）
 tests/
   test_exact_amount.py  # 精金额可复跑用例（服务层，6 组）
   test_concurrency.py   # 真实线程打 HTTP 的并发与端到端用例（4 组）
@@ -220,6 +399,16 @@ tests/
   test_batch_http.py    # 批次派工 HTTP 端到端/并发/重启用例（7 组）
   test_remittance.py    # 对公汇款核销服务层精规则用例（10 组，含旧库回填/跨汇款补核）
   test_remittance_http.py# 核销 HTTP 端到端/并发冲回/重启/旧库启动用例（7 组）
+  test_alerting.py      # 欠款告警服务层规则用例（10 组：初态/边界/双提交/
+                        #   同事务最终口径/停用/独立订阅/认领互斥）
+  test_alert_http.py    # 告警 HTTP+本地接收端端到端（11 组：顺序载荷/500 与
+                        #   超时与拒连重试同内容/FIFO/停用/订阅隔离/重启/
+                        #   双进程共库/派工结算触发/并发不阻塞/路由校验）
+  alert_receiver.py     # 测试与验证共用的可编程本地 HTTP 接收端
+tools/
+  alert_receiver.py     # 独立本地接收端 CLI（JSONL 留痕、--fail-first/--delay、
+                        #   /__control/* 运行时故障注入）
+  alert_verify.py        # 可复跑端到端验证脚本（36 项断言，退出码即结果）
 run_tests.sh
 ```
 
@@ -292,3 +481,13 @@ run_tests.sh
 7. **批次口径冻结在终报上**：`settled_amount` 一经结清不再改变，旧接口
    回执、撤销与模拟退款都不回写批次预算，保证"一批任务共享上限"的核算
    不受后续账务调整扰动。
+8. **告警判定与账务同事务、只看最终态**：评估挂在五个核销事务钩子的末尾、
+   提交之前，复用同一把 `BEGIN IMMEDIATE` 写锁与最终欠款；一次提交内的
+   撤回/补核中间态不会产生假跃迁，通知行与状态机更新随账务原子提交或回滚，
+   不需要额外的事件表/消息总线。
+9. **顺序靠"订阅队首认领"、可靠靠稳定编号 + 租约**：通知一旦产生即固化
+   `notification_id` 与 `payload_json`，重试字节不变供接收方去重；投递侧
+   只认领每订阅最小未送达序号，2xx 才推进，跨进程用条件 UPDATE + 锁租约
+   互斥与接管。投递是异步并发的守护线程，网络等待绝不阻塞账务请求或其他
+   订阅；语义为 at-least-once + 稳定去重键，而不是追求"恰好一次"的分布式
+   事务（接收方去重是需求明确的协作方式）。

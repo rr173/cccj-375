@@ -250,6 +250,66 @@ CREATE INDEX IF NOT EXISTS idx_ledger_recv_seq
     ON recon_ledger(receivable_id, seq);
 CREATE INDEX IF NOT EXISTS idx_ledger_contract
     ON recon_ledger(contract_id, entry_type);
+
+-- 合约欠款告警订阅：订阅编号由调用方提供；两个整数阈值满足 上限 > 下限 >= 0。
+-- state 是订阅启用当时按欠款确定的状态机初态（normal/alert），初始化本身不发通知；
+-- status=disabled 后不再产生新通知，但已产生的通知仍按原地址继续投递。
+CREATE TABLE IF NOT EXISTS alert_subscription (
+    subscription_id   TEXT PRIMARY KEY,
+    contract_id       TEXT NOT NULL REFERENCES contract(contract_id),
+    callback_url      TEXT NOT NULL,                 -- 催收系统接收地址（HTTP/HTTPS）
+    upper_threshold   INTEGER NOT NULL,             -- 告警上限（欠款 >= 上限 -> alert）
+    lower_threshold   INTEGER NOT NULL,             -- 恢复下限（欠款 <= 下限 -> normal）
+    state             TEXT NOT NULL CHECK (state IN ('normal', 'alert')),
+    status            TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'disabled')),
+    created_at        TEXT NOT NULL,
+    disabled_at       TEXT,
+    enabled_at        TEXT,
+    -- 跨列约束必须放在全部列定义之后（SQLite 语法：列定义列表后才是表约束）
+    CHECK (upper_threshold > lower_threshold),
+    CHECK (lower_threshold >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_alert_sub_contract
+    ON alert_subscription(contract_id, status);
+
+-- 告警通知队列：每次状态跃迁恰好一行；notification_id 为稳定编号，
+-- 重试始终重发同一 payload_json 字节，接收方据此去重。
+-- sub_seq 是订阅内单调序号；同一订阅严格按 (subscription_id, sub_seq) FIFO：
+-- 只有队首（最小未 delivered 的 sub_seq）会被认领投递，收到 2xx 标记 delivered
+-- 后才允许下一条被尝试；跨进程靠条件认领（delivery_status/locked_at）互斥。
+CREATE TABLE IF NOT EXISTS alert_notification (
+    notification_id   TEXT PRIMARY KEY,              -- NTF-<全局 seq:010d>，稳定去重键
+    seq               INTEGER NOT NULL UNIQUE,       -- 全局创建顺序
+    subscription_id   TEXT NOT NULL REFERENCES alert_subscription(subscription_id),
+    contract_id       TEXT NOT NULL REFERENCES contract(contract_id),
+    sub_seq           INTEGER NOT NULL,              -- 订阅内顺序（1,2,3...）
+    callback_url      TEXT NOT NULL,                 -- 投递地址快照：停用后仍投原地址
+    type              TEXT NOT NULL CHECK (type IN ('alert', 'recovery')),
+    arrears_amount    INTEGER NOT NULL CHECK (arrears_amount >= 0), -- 触发时欠款
+    upper_threshold   INTEGER NOT NULL,               -- 阈值快照
+    lower_threshold   INTEGER NOT NULL,
+    reason            TEXT NOT NULL,                 -- 业务原因码（同核销触发原因）
+    reason_desc       TEXT NOT NULL,                 -- 中文业务原因
+    trigger_ref       TEXT,                          -- 触发事务标识（流水/回执/月份）
+    payload_json      TEXT NOT NULL,                 -- 固定回调内容（重试内容不变）
+    delivery_status   TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (delivery_status IN ('pending', 'delivering', 'delivered')),
+    attempts          INTEGER NOT NULL DEFAULT 0,    -- 已发起 HTTP 尝试次数
+    next_attempt_at   TEXT NOT NULL,                 -- 最早可投递时刻（UTC ISO）
+    locked_by         TEXT,                          -- 当前认领投递者（worker 实例标识）
+    locked_at         TEXT,                          -- 认领时刻（租约，崩溃后可被回收）
+    last_error        TEXT,                          -- 最近一次失败原因
+    created_at        TEXT NOT NULL,
+    delivered_at      TEXT,
+    UNIQUE (subscription_id, sub_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_alert_notif_due
+    ON alert_notification(delivery_status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_alert_notif_subseq
+    ON alert_notification(subscription_id, sub_seq);
+CREATE INDEX IF NOT EXISTS idx_alert_notif_contract
+    ON alert_notification(contract_id);
 """
 
 

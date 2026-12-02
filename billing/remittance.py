@@ -354,9 +354,27 @@ def on_usage_receipt_booked_tx(
         " ON CONFLICT(receipt_id) DO NOTHING",
         (REASON_LATE_RECEIPT, _now(), receipt_id),
     )
-    return _reconcile_tx(
+    new_entries = _reconcile_tx(
         conn, contract_id, REASON_LATE_RECEIPT, receipt_id
     )
+    # 事务末尾按最终欠款评估订阅跃迁（含派工后台结算复用本路径）。
+    _evaluate_alerts_tx(conn, contract_id, REASON_LATE_RECEIPT, receipt_id)
+    return new_entries
+
+
+def _evaluate_alerts_tx(
+    conn: sqlite3.Connection,
+    contract_id: str,
+    reason: str,
+    trigger_serial: str | None,
+) -> list[dict[str, Any]]:
+    """账务事务末尾的欠款告警评估（与账务/核销同一事务，按最终欠款判定一次）。
+
+    延迟导入避免 alerting <-> remittance 的模块循环。
+    """
+    from . import alerting
+
+    return alerting.evaluate_contract_tx(conn, contract_id, reason, trigger_serial)
 
 
 def on_month_closed_tx(
@@ -380,9 +398,11 @@ def on_month_closed_tx(
                 int(r["total_amount"]), REASON_MONTH_CLOSED, _now(),
             ),
         )
-    return _reconcile_tx(
+    new_entries = _reconcile_tx(
         conn, contract_id, REASON_MONTH_CLOSED, usage_month
     )
+    _evaluate_alerts_tx(conn, contract_id, REASON_MONTH_CLOSED, usage_month)
+    return new_entries
 
 
 def on_receipt_cancelled_tx(
@@ -446,12 +466,17 @@ def on_receipt_cancelled_tx(
     new_writeoffs = _reconcile_tx(
         conn, contract_id, REASON_RECEIPT_CANCELLED, receipt_id
     )
+    # 撤销事务内"撤回本账项全部核销 + 引擎补核"已全部完成，只按最终欠款判定一次。
+    alerts = _evaluate_alerts_tx(
+        conn, contract_id, REASON_RECEIPT_CANCELLED, receipt_id
+    )
     return {
         "receivable_id": receipt_id,
         "withdrawn_amount": withdrawn_total,
         "withdrawal_count": len(withdrawals),
         "withdrawals": withdrawals,
         "new_writeoffs": new_writeoffs,
+        "alerts": alerts,
     }
 
 
@@ -504,6 +529,7 @@ def register_arrival(
         new_entries = _reconcile_tx(
             conn, contract_id, REASON_ARRIVAL, bank_serial
         )
+        _evaluate_alerts_tx(conn, contract_id, REASON_ARRIVAL, bank_serial)
         dto = get_remittance(conn, bank_serial)
         dto["idempotent_replay"] = False
         dto["new_entries"] = new_entries
@@ -595,6 +621,10 @@ def register_reversal(
         new_writeoffs = _reconcile_tx(
             conn, contract_id, REASON_BANK_REVERSAL, bank_serial
         )
+        # 冲回事务内 LIFO 撤回 + 补核销均已落定，按最终欠款评估（中间态不产生通知）。
+        alerts = _evaluate_alerts_tx(
+            conn, contract_id, REASON_BANK_REVERSAL, bank_serial
+        )
         return {
             "idempotent_replay": False,
             "reversal": _reversal_dto(
@@ -607,6 +637,7 @@ def register_reversal(
             "withdrawals": withdrawals,
             "new_writeoffs": new_writeoffs,
             "entries": withdrawals + new_writeoffs,
+            "alerts": alerts,
         }
 
 
